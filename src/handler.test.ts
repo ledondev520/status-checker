@@ -389,17 +389,123 @@ describe(handler.check.name, () => {
             putMetricData: jest.Mock;
         };
 
+        const parameter = {
+            Parameter: {
+                Value: Buffer.from(
+                    JSON.stringify([{ url: "http://example.com" }]),
+                ).toString("base64"),
+            },
+        };
+
         beforeEach(() => {
-            ssm.getParameter.mockResolvedValueOnce({
-                Parameter: {
-                    Value: Buffer.from(
-                        JSON.stringify([{ url: "http://example.com" }]),
-                    ).toString("base64"),
+            ssm.getParameter.mockResolvedValueOnce(parameter);
+        });
+
+        describe("Lambda deadline", () => {
+            const invoke = (parameter: string, budget: number) => {
+                const deadline = Date.now() + budget;
+                const context = {
+                    getRemainingTimeInMillis: () => deadline - Date.now(),
+                } as Context;
+                return handler.check({ parameter }, context, jest.fn());
+            };
+
+            const waitForAbort = (signal?: AbortSignal | null) =>
+                new Promise<never>((_, reject) => {
+                    signal?.addEventListener("abort", () =>
+                        reject(signal.reason),
+                    );
+                });
+
+            beforeEach(() => {
+                jest.useFakeTimers();
+                jest.spyOn(global, "fetch").mockResolvedValue(new Response());
+            });
+
+            afterEach(() => {
+                jest.restoreAllMocks();
+                jest.useRealTimers();
+            });
+
+            test.each([
+                [1_100, 100],
+                [30_000, 10_000],
+            ])(
+                "limits a request with %i ms remaining",
+                async (budget, limit) => {
+                    jest.mocked(fetch).mockImplementationOnce((_url, options) =>
+                        waitForAbort(options?.signal),
+                    );
+                    const result = invoke(`timeout-${budget}`, budget);
+                    await jest.advanceTimersByTimeAsync(limit - 1);
+                    expect(fetch).toHaveBeenCalledTimes(1);
+                    expect(cloudwatch.putMetricData).not.toHaveBeenCalled();
+                    await jest.advanceTimersByTimeAsync(1);
+                    expect(cloudwatch.putMetricData).toHaveBeenCalledTimes(1);
+                    const metrics =
+                        cloudwatch.putMetricData.mock.calls[0][0].MetricData;
+                    expect(metrics[0].StatisticValues.Sum).toBe(0);
+                    expect(metrics[1].StatisticValues.Sum).toBe(limit);
+                    await result;
+                    expect(jest.getTimerCount()).toBe(0);
                 },
+            );
+
+            test("does not start work when the budget is exhausted", async () => {
+                await invoke("expired", 0);
+                expect(ssm.getParameter).not.toHaveBeenCalled();
+                expect(fetch).not.toHaveBeenCalled();
+                expect(cloudwatch.putMetricData).not.toHaveBeenCalled();
+            });
+
+            test("accounts for time spent loading endpoints", async () => {
+                ssm.getParameter.mockReset().mockImplementationOnce(() => {
+                    jest.advanceTimersByTime(200);
+                    return parameter;
+                });
+                await invoke("slow-ssm", 1_100);
+                expect(ssm.getParameter).toHaveBeenCalledTimes(1);
+                expect(fetch).not.toHaveBeenCalled();
+                expect(cloudwatch.putMetricData).not.toHaveBeenCalled();
+                expect(jest.getTimerCount()).toBe(0);
+            });
+
+            test("aborts SSM without caching the timeout", async () => {
+                ssm.getParameter
+                    .mockReset()
+                    .mockImplementationOnce((_input, options) =>
+                        waitForAbort(options?.abortSignal),
+                    )
+                    .mockResolvedValueOnce(parameter);
+                const result = invoke("retry-ssm", 1_500);
+                await jest.advanceTimersByTimeAsync(1_400);
+                expect(
+                    ssm.getParameter.mock.calls[0][1]?.abortSignal.aborted,
+                ).toBe(true);
+                await result;
+                await invoke("retry-ssm", 5_000);
+                expect(ssm.getParameter).toHaveBeenCalledTimes(2);
+                expect(fetch).toHaveBeenCalledTimes(1);
+                expect(jest.getTimerCount()).toBe(0);
+            });
+
+            test("cancels an outstanding metric before Lambda times out", async () => {
+                cloudwatch.putMetricData.mockImplementationOnce(
+                    (_input, options) => waitForAbort(options?.abortSignal),
+                );
+                const result = invoke("slow-cloudwatch", 1_500);
+                await jest.advanceTimersByTimeAsync(1_399);
+                const signal =
+                    cloudwatch.putMetricData.mock.calls[0][1]?.abortSignal;
+                expect(signal?.aborted).toBe(false);
+                await jest.advanceTimersByTimeAsync(1);
+                expect(signal.aborted).toBe(true);
+                await result;
+                expect(jest.getTimerCount()).toBe(0);
             });
         });
 
-        const ctx = {} as unknown as Context;
+        const ctx = { getRemainingTimeInMillis: () => 30_000 } as Context;
 
         test("create cloudwatch metric", async () => {
             mockAgent
@@ -424,6 +530,9 @@ describe(handler.check.name, () => {
                             }),
                         }),
                     ]),
+                }),
+                expect.objectContaining({
+                    abortSignal: expect.any(AbortSignal),
                 }),
             );
         });

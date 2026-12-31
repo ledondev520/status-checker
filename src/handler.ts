@@ -4,7 +4,7 @@ import {
     type PutMetricDataCommandInput,
 } from "@aws-sdk/client-cloudwatch";
 import { SSM } from "@aws-sdk/client-ssm";
-import type { Handler } from "aws-lambda";
+import type { Context, Handler } from "aws-lambda";
 
 type RequestInit = Parameters<typeof fetch>[1];
 
@@ -86,10 +86,12 @@ export const asMetricData = (output: Output): PutMetricDataCommandInput => {
     };
 };
 
-export const putMetricData = async (output: Output) => {
+export const putMetricData = async (output: Output, signal?: AbortSignal) => {
     const params = asMetricData(output);
     try {
-        const response = await cloudwatch.putMetricData(params);
+        const response = signal
+            ? await cloudwatch.putMetricData(params, { abortSignal: signal })
+            : await cloudwatch.putMetricData(params);
         log(`logged metrics to CloudWatch at: ${params.Namespace}`, response);
         return response;
     } catch (error) {
@@ -99,9 +101,11 @@ export const putMetricData = async (output: Output) => {
     }
 };
 
+const requestTimeoutMs = 10_000;
+
 export const checkEndpoint = async (
     endpoint: Endpoint,
-    timeout = 10000,
+    timeout = requestTimeoutMs,
 ): Promise<Output> => {
     const defaultMethod = "GET";
     const options: Endpoint = JSON.parse(JSON.stringify(endpoint));
@@ -139,12 +143,15 @@ export const checkEndpoint = async (
     }
 };
 
-export const endpointsFromSsm = async (name: string): Promise<Endpoint[]> => {
+export const endpointsFromSsm = async (
+    name: string,
+    signal?: AbortSignal,
+): Promise<Endpoint[]> => {
     try {
-        const result = await ssm.getParameter({
-            Name: name,
-            WithDecryption: true,
-        });
+        const params = { Name: name, WithDecryption: true };
+        const result = signal
+            ? await ssm.getParameter(params, { abortSignal: signal })
+            : await ssm.getParameter(params);
         return JSON.parse(
             Buffer.from(result.Parameter?.Value as string, "base64").toString(
                 "ascii",
@@ -159,28 +166,75 @@ export const endpointsFromSsm = async (name: string): Promise<Endpoint[]> => {
 export const endpointsFromParameter = async (
     name: string,
     cache: Record<string, Endpoint[]>,
+    signal?: AbortSignal,
 ): Promise<Endpoint[]> => {
     if (!cache[name]) {
-        cache[name] = await endpointsFromSsm(name);
+        const endpoints = await endpointsFromSsm(name, signal);
+        if (signal?.aborted) {
+            return [];
+        }
+        cache[name] = endpoints;
     }
     return cache[name];
 };
 
+// Leave time to report a timed-out check and to finish the invocation.
+const metricReserveMs = 1_000;
+const shutdownReserveMs = 100;
+
 const checkEndpointAndPutMetricData = async (
     endpoint: Endpoint,
-): Promise<Output> => {
-    const output = await checkEndpoint(endpoint);
-    await putMetricData(output);
+    context: Context,
+    signal: AbortSignal,
+) => {
+    const budget = context.getRemainingTimeInMillis() - metricReserveMs;
+    if (budget <= 0 || signal.aborted) {
+        return;
+    }
+    const output = await checkEndpoint(
+        endpoint,
+        Math.min(requestTimeoutMs, budget),
+    );
+    if (
+        !signal.aborted &&
+        context.getRemainingTimeInMillis() > shutdownReserveMs
+    ) {
+        await putMetricData(output, signal);
+    }
     return output;
 };
 
 const cache: Record<string, Endpoint[]> = {};
 
-export const check: Handler<{ parameter: string }> = async (event) => {
+export const check: Handler<{ parameter: string }> = async (event, context) => {
     log(event);
-    const endpoints = await endpointsFromParameter(event.parameter, cache);
-    const outputs = await Promise.all(
-        endpoints.map(checkEndpointAndPutMetricData),
+    const remaining = context.getRemainingTimeInMillis();
+    if (remaining <= metricReserveMs) {
+        return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+        () => controller.abort(),
+        remaining - shutdownReserveMs,
     );
-    log(outputs);
+    try {
+        const endpoints = await endpointsFromParameter(
+            event.parameter,
+            cache,
+            controller.signal,
+        );
+        const outputs = await Promise.all(
+            endpoints.map((endpoint) =>
+                checkEndpointAndPutMetricData(
+                    endpoint,
+                    context,
+                    controller.signal,
+                ),
+            ),
+        );
+        log(outputs);
+    } finally {
+        clearTimeout(timer);
+    }
 };

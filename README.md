@@ -28,6 +28,14 @@ with following properties.
 -   `method`: http method (default: "GET")
 -   `headers` - http headers (default: {})
 
+### Timeouts
+
+Each HTTP request has a ten-second limit. The handler shortens it when
+needed to leave one second for CloudWatch. It skips new checks when that
+time is all that remains. A request that times out reports HTTPCode 0.
+Pending SSM and CloudWatch calls receive an abort signal 100 ms before
+the Lambda deadline.
+
 ### Example
 
 ```
